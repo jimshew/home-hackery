@@ -1,0 +1,136 @@
+esphome:
+  name: furnace-led-reader
+  friendly_name: Furnace LED Code Reader
+
+esp32:
+  board: m5stack-atom
+  framework:
+    type: arduino
+
+logger:
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# MQTT Configuration (Plain TCP on port 1883, no TLS)
+mqtt:
+  broker: 192.168.1.100
+  port: 1883
+  # Optional: uncomment if your Mosquitto/MQTT broker requires auth
+  # username: !secret mqtt_user
+  # password: !secret mqtt_password
+  topic_prefix: furnace/led_reader
+  discovery: true
+  # Fires immediately once MQTT connects on initial power-up/reboot
+  on_connect:
+    - mqtt.publish:
+        topic: furnace/led_reader/heartbeat
+        payload: '{"status":"online","event":"boot"}'
+        retain: true
+    - component.update: device_uptime
+
+globals:
+  - id: pulse_counter
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+# Periodic 1-hour heartbeat (publishes every 1 hour after boot)
+interval:
+  - interval: 1h
+    then:
+      - mqtt.publish:
+          topic: furnace/led_reader/heartbeat
+          payload: !lambda |-
+            char buf[128];
+            snprintf(buf, sizeof(buf), "{\"status\":\"online\",\"event\":\"hourly\",\"uptime_s\":%.0f,\"rssi\":%.0f}", id(device_uptime).state, id(wifi_signal_db).state);
+            return std::string(buf);
+          retain: true
+
+# Sensors
+sensor:
+  # 1. Read raw voltage from the photoresistor every 20ms
+  - platform: adc
+    pin: GPIO32
+    id: ldr_voltage
+    name: "Furnace LED Raw Voltage"
+    attenuation: 12db
+    update_interval: 20ms
+    internal: true
+
+  # 2. Final flash count -> furnace/led_reader/sensor/furnace_flash_count/state
+  - platform: template
+    name: "Furnace Flash Count"
+    id: last_flash_count
+    accuracy_decimals: 0
+    icon: "mdi:counter"
+    on_value:
+      then:
+        - text_sensor.template.publish:
+            id: furnace_fault_text
+            state: !lambda |-
+              int c = (int)x;
+              switch(c) {
+                case 1: return "1 Flash: Reverse Polarity / Grounding Issue";
+                case 2: return "2 Flashes: Pressure Switch Open (Check Collector Box / Drain / Vent)";
+                case 3: return "3 Flashes: Pressure Switch Stuck Closed";
+                case 4: return "4 Flashes: High Limit Switch Open (Overheat / Airflow)";
+                case 5: return "5 Flashes: Rollout / Auxiliary Limit Open";
+                case 6: return "6 Flashes: Flame Sensed Without Gas Valve (Stuck Gas Valve)";
+                case 7: return "7 Flashes: Ignition Lockout / Failed to Light (Check Burners / Crossover / Gas)";
+                case 8: return "8 Flashes: Low Flame Sense Current (Clean Flame Sensor)";
+                case 9: return "9 Flashes: Control Board Internal Fault";
+                default: return "Code: " + to_string(c) + " Flashes (Check Board Manual)";
+              }
+
+  # 3. Uptime sensor (also updates automatically every 1h to MQTT)
+  - platform: uptime
+    name: "Uptime"
+    id: device_uptime
+    update_interval: 1h
+
+  # 4. Wi-Fi Signal sensor (also updates automatically every 1h to MQTT)
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    id: wifi_signal_db
+    update_interval: 1h
+
+# Convert analog voltage into a clean ON/OFF pulse sensor
+binary_sensor:
+  - platform: template
+    name: "Furnace LED State"
+    id: led_state
+    internal: true
+    lambda: |-
+      return id(ldr_voltage).state > 1.5;
+    filters:
+      - delayed_on: 40ms
+      - delayed_off: 40ms
+    on_press:
+      then:
+        - lambda: |-
+            id(pulse_counter) += 1;
+        - script.execute: commit_flash_code
+
+# Wait for the 1.8-second inter-code pause, then latch & publish
+script:
+  - id: commit_flash_code
+    mode: restart
+    then:
+      - delay: 1800ms
+      - lambda: |-
+          int count = id(pulse_counter);
+          id(pulse_counter) = 0;
+          if (count > 0) {
+            id(last_flash_count).publish_state(count);
+          }
+
+# Decoded text -> furnace/led_reader/text_sensor/furnace_fault_diagnosis/state
+text_sensor:
+  - platform: template
+    name: "Furnace Fault Diagnosis"
+    id: furnace_fault_text
+    icon: "mdi:alert-circle-outline"

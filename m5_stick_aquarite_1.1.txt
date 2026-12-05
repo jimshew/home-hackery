@@ -1,0 +1,271 @@
+esphome:
+  name: aquarite-bridge
+  friendly_name: AquaRite RS485 Bridge
+  on_boot:
+    priority: 600
+    then:
+      # If woken from deep sleep by timer and pump (VIN) is still off, go right back to sleep
+      - delay: 500ms
+      - if:
+          condition:
+            lambda: 'return id(vin_voltage).state < 4.0;'
+          then:
+            - light.turn_off: lcd_backlight
+            - deep_sleep.enter: sleep_mode
+
+esp32:
+  board: m5stick-c
+  framework:
+    type: arduino
+
+# ================= WIFI & OTA CONFIGURATION =================
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+  ap:
+    ssid: "AquaRite-Bridge-Fallback"
+
+logger:
+  baud_rate: 0  # Free hardware UART for clean RS485 communication
+
+api:
+ota:
+  - platform: esphome
+
+# ================= MQTT CONFIGURATION =================
+mqtt:
+  id: mqtt_client
+  broker: "192.168.1.XXX"   # Replace with your MQTT broker IP
+  port: 1883
+  username: "YOUR_MQTT_USER"
+  password: "YOUR_MQTT_PASSWORD"
+  topic_prefix: "pool/aquarite"
+  discovery: true
+# ======================================================
+
+external_components:
+  - source: github://oxan/esphome-stream-server
+
+# RS485 Hat UART (M5StickC Plus 1.1: TX=GPIO0, RX=GPIO26)
+uart:
+  id: rs485_uart
+  tx_pin: GPIO0
+  rx_pin: GPIO26
+  baud_rate: 19200
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+  debug:
+    direction: RX
+    dummy_receiver: false  # Must remain false so stream_server receives all bytes
+    after:
+      bytes: 16
+      timeout: 20ms
+    sequence:
+      - lambda: |-
+          // 1. Publish every raw incoming RS485 packet as hex to MQTT
+          std::string hex_str;
+          char buf;
+          for (size_t i = 0; i < bytes.size(); i++) {
+            snprintf(buf, sizeof(buf), "%02X ", bytes[i]);
+            hex_str += buf;
+          }
+          id(mqtt_client)->publish("pool/aquarite/raw_rx_packet", hex_str);
+
+          // 2. Parse Hayward AquaRite status frame (0x10 0x02 0x00 0x12 [SALT] [STATUS] ...)
+          for (size_t i = 0; i + 7 < bytes.size(); i++) {
+            if (bytes[i] == 0x10 && bytes[i+1] == 0x02 && bytes[i+2] == 0x00 && bytes[i+3] == 0x12) {
+              uint16_t ppm = (uint16_t)bytes[i+4] * 50;
+              uint8_t st = bytes[i+5];
+
+              id(swg_salt_ppm).publish_state(ppm);
+              id(swg_status_raw).publish_state(st);
+
+              std::string status_txt = "IDLE / STANDBY";
+              if (st & 0x08) status_txt = "NO FLOW";
+              else if (st & 0x04) status_txt = "HIGH SALT!";
+              else if (st & 0x02) status_txt = "LOW SALT / INSP";
+              else if (st & 0x10) status_txt = "SUPER CHLOR";
+              else if (st & 0x01) status_txt = "GENERATING";
+
+              id(swg_status_text).publish_state(status_txt);
+              break;
+            }
+          }
+
+# TCP Serial Socket for nodejs-poolController
+stream_server:
+  uart_id: rs485_uart
+  port: 8888
+
+# ================= SENSORS =================
+sensor:
+  # 1. Raw DC Bus Voltage via Voltage Divider on GPIO36
+  #    Set for 120k (R1) + 10k (R2) -> multiply: 13.0
+  #    (Change multiply to 11.0 if using 100k + 10k)
+  - platform: adc
+    pin: GPIO36
+    name: "AquaRite Raw DC Bus"
+    id: dc_bus_voltage
+    attenuation: 12db
+    update_interval: 2s
+    unit_of_measurement: "V"
+    accuracy_decimals: 1
+    filters:
+      - sliding_window_moving_average:
+          window_size: 5
+          send_every: 2
+      - multiply: 13.0
+
+  # 2. Parsed AquaRite RS485 Telemetry
+  - platform: template
+    name: "AquaRite Salt PPM"
+    id: swg_salt_ppm
+    unit_of_measurement: "ppm"
+    accuracy_decimals: 0
+  - platform: template
+    name: "AquaRite Status Byte"
+    id: swg_status_raw
+    accuracy_decimals: 0
+
+  # 3. Wi-Fi Signal Strength inside steel enclosure
+  - platform: wifi_signal
+    name: "AquaRite Bridge WiFi RSSI"
+    id: wifi_rssi
+    update_interval: 30s
+
+text_sensor:
+  - platform: template
+    name: "AquaRite Status"
+    id: swg_status_text
+
+# ================= AXP192 PMIC & BATTERY UPS =================
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  scan: false
+
+axp192:
+  model: M5STICKC
+  address: 0x34
+  update_interval: 2s
+  battery_level:
+    name: "Bridge Battery Level"
+    id: bat_level
+  internal_temperature:
+    name: "SWG Box Internal Temp"
+    id: box_temp
+  vin_voltage:
+    name: "Bridge VIN Voltage"
+    id: vin_voltage
+    on_value_range:
+      - below: 4.0
+        then:
+          - delay: 10s  # Give njsPC 10s to log offline/no-flow transition cleanly
+          - light.turn_off: lcd_backlight
+          - deep_sleep.enter: sleep_mode
+
+# ================= ST7789V LCD DISPLAY (5 ROTATING PAGES) =================
+spi:
+  clk_pin: GPIO13
+  mosi_pin: GPIO15
+
+output:
+  - platform: ledc
+    pin: GPIO27
+    id: backlight_pwm
+
+light:
+  - platform: monochromatic
+    output: backlight_pwm
+    name: "LCD Backlight"
+    id: lcd_backlight
+    restore_mode: ALWAYS_ON
+    on_turn_on:
+      - delay: 120s  # Auto-off after 2 minutes to save battery & heat
+      - light.turn_off: lcd_backlight
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: font_title
+    size: 18
+  - file: "gfonts://Roboto@500"
+    id: font_body
+    size: 16
+  - file: "gfonts://Roboto@700"
+    id: font_big
+    size: 32
+
+display:
+  - platform: st7789v
+    model: TTGO_TDisplay_135x240
+    cs_pin: GPIO5
+    dc_pin: GPIO23
+    reset_pin: GPIO18
+    rotation: 90
+    update_interval: 1s
+    id: stick_display
+    pages:
+      # Page 1: Network IP, Port & Wi-Fi RSSI
+      - id: page_net
+        lambda: |-
+          it.print(5, 5, id(font_title), Color(0, 255, 255), "njsPC BRIDGE");
+          it.printf(5, 36, id(font_body), Color(255, 255, 255), "IP: %s", wifi::global_wifi_component->get_ip_addresses().str().c_str());
+          it.print(5, 64, id(font_body), Color(255, 255, 0), "TCP Port: 8888");
+          it.printf(5, 92, id(font_body), Color(180, 180, 180), "WiFi: %.0f dBm", id(wifi_rssi).state);
+
+      # Page 2: Salt Level (PPM)
+      - id: page_salt
+        lambda: |-
+          it.print(5, 5, id(font_title), Color(0, 255, 255), "SALT LEVEL");
+          if (std::isnan(id(swg_salt_ppm).state)) {
+            it.print(5, 45, id(font_big), Color(255, 165, 0), "----");
+          } else {
+            it.printf(5, 45, id(font_big), Color(0, 255, 0), "%.0f PPM", id(swg_salt_ppm).state);
+          }
+
+      # Page 3: AquaRite Operating Status
+      - id: page_status
+        lambda: |-
+          it.print(5, 5, id(font_title), Color(0, 255, 255), "SWG STATUS");
+          it.printf(5, 46, id(font_title), Color(255, 255, 255), "%s", id(swg_status_text).state.c_str());
+          it.printf(5, 92, id(font_body), Color(180, 180, 180), "Raw: 0x%02X", (int)id(swg_status_raw).state);
+
+      # Page 4: Raw DC Bus Voltage (Cell Load) & Box Temp
+      - id: page_cell_bus
+        lambda: |-
+          it.print(5, 5, id(font_title), Color(0, 255, 255), "CELL & BOX");
+          it.printf(5, 36, id(font_body), id(dc_bus_voltage).state < 29.0 ? Color(0, 255, 0) : Color(255, 255, 255), "DC Bus: %.1f V", id(dc_bus_voltage).state);
+          it.printf(5, 64, id(font_body), Color(255, 255, 0), "Cell: %s", id(dc_bus_voltage).state < 29.0 ? "DRAWING LOAD" : "IDLE");
+          it.printf(5, 92, id(font_body), Color(255, 180, 100), "Box Temp: %.1f C", id(box_temp).state);
+
+      # Page 5: UPS Battery & Pump Power State
+      - id: page_power
+        lambda: |-
+          it.print(5, 5, id(font_title), Color(0, 255, 255), "POWER / UPS");
+          it.printf(5, 36, id(font_body), Color(255, 255, 255), "VIN: %.2f V", id(vin_voltage).state);
+          it.printf(5, 64, id(font_body), Color(255, 255, 255), "Bat: %.0f %%", id(bat_level).state);
+          it.printf(5, 92, id(font_body), id(vin_voltage).state > 4.0 ? Color(0, 255, 0) : Color(255, 80, 80), "Pump: %s", id(vin_voltage).state > 4.0 ? "RUNNING" : "OFF");
+
+# Rotate LCD display page every 5 seconds
+interval:
+  - interval: 5s
+    then:
+      - display.page.show_next: stick_display
+      - component.update: stick_display
+
+# Front M5 Button wakes LCD & skips to next page immediately
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO37
+      inverted: true
+    name: "M5 Button"
+    on_press:
+      - light.turn_on: lcd_backlight
+      - display.page.show_next: stick_display
+      - component.update: stick_display
+
+deep_sleep:
+  id: sleep_mode
+  sleep_duration: 5min
