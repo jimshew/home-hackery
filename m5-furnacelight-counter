@@ -1,0 +1,187 @@
+import time
+import ujson
+import ntptime
+from machine import Pin, ADC
+from umqtt.simple import MQTTClient
+
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
+MQTT_BROKER = "192.168.1.100"
+MQTT_PORT = 1883
+MQTT_CLIENT_ID = "m5_atom_furnace"
+MQTT_USER = None
+MQTT_PASS = None
+
+TOPIC_M5 = b"Furnace/m5"
+TOPIC_LIGHT = b"Furnace/Light"
+
+# Sensor Config (M5 Atom Lite Grove Port: G32 / G26)
+USE_ANALOG = True
+ANALOG_PIN = 32
+DIGITAL_PIN = 26
+
+LIGHT_THRESHOLD = 2000
+INVERT_ANALOG = True
+DIGITAL_ACTIVE_HIGH = False
+
+# Timing Thresholds (ms)
+SAMPLE_INTERVAL_MS = 50
+STEADY_ON_MS = 3000
+CODE_GAP_MS = 2000
+HEATER_OFF_MS = 5500
+HEARTBEAT_PUBLISH_MS = 2000
+
+# ==========================================
+# 2. SENSOR & NETWORK HELPERS
+# ==========================================
+if USE_ANALOG:
+    sensor = ADC(Pin(ANALOG_PIN))
+    sensor.atten(ADC.ATTN_11DB)
+else:
+    sensor = Pin(DIGITAL_PIN, Pin.IN)
+
+def read_led_state():
+    if USE_ANALOG:
+        raw = sensor.read()
+        state = (1 if raw < LIGHT_THRESHOLD else 0) if INVERT_ANALOG else (1 if raw > LIGHT_THRESHOLD else 0)
+        return state, raw
+    else:
+        raw = sensor.value()
+        state = (1 if raw == 1 else 0) if DIGITAL_ACTIVE_HIGH else (1 if raw == 0 else 0)
+        return state, raw
+
+def sync_ntp():
+    try:
+        ntptime.settime()
+        print("[NTP] Clock synced")
+    except Exception as e:
+        print("[NTP] Sync skipped:", e)
+
+def get_unix_time():
+    t = int(time.time())
+    return t + 946684800 if t < 1500000000 else t
+
+def connect_mqtt():
+    while True:
+        try:
+            client = MQTTClient(
+                MQTT_CLIENT_ID,
+                MQTT_BROKER,
+                port=MQTT_PORT,
+                user=MQTT_USER,
+                password=MQTT_PASS,
+                keepalive=30
+            )
+            client.connect()
+            print("[MQTT] Connected to:", MQTT_BROKER)
+            return client
+        except Exception as e:
+            print("[MQTT] Retry in 3s:", e)
+            time.sleep(3)
+
+# ==========================================
+# 3. MAIN LOOP
+# ==========================================
+sync_ntp()
+mqtt = connect_mqtt()
+
+last_state = 0
+last_change_ms = time.ticks_ms()
+last_publish_ms = time.ticks_ms()
+last_cal_ms = time.ticks_ms()
+
+pulse_count = 0
+reported_code = 0
+off_count = 0
+idle = 1
+status = 0
+message = "HEATER OFF"
+
+last_light_msg = ""
+last_light_status = -1
+
+print("[SYS] Furnace flash counter started")
+
+while True:
+    now_ms = time.ticks_ms()
+    curr_state, raw_val = read_led_state()
+
+    if time.ticks_diff(now_ms, last_cal_ms) >= 1000:
+        print("[RAW] State: {} | Raw: {} | Held: {}ms".format(
+            curr_state, raw_val, time.ticks_diff(now_ms, last_change_ms)))
+        last_cal_ms = now_ms
+
+    if curr_state != last_state:
+        duration_ms = time.ticks_diff(now_ms, last_change_ms)
+        if curr_state == 1:
+            pulse_count += 1
+            off_count = 0
+            idle = 0
+            status = 1
+            print("[EDGE] LED ON  | Raw: {} | Pulse #: {} (OFF {}ms)".format(
+                raw_val, pulse_count, duration_ms))
+        else:
+            status = 0
+            print("[EDGE] LED OFF | Raw: {} | Width: {}ms".format(
+                raw_val, duration_ms))
+
+        last_state = curr_state
+        last_change_ms = now_ms
+
+    held_ms = time.ticks_diff(now_ms, last_change_ms)
+
+    if curr_state == 1:
+        if held_ms >= STEADY_ON_MS:
+            if message != "HEATER READY":
+                print("[STATE] Steady ON -> HEATER READY")
+            pulse_count = 0
+            reported_code = 0
+            idle = 0
+            message = "HEATER READY"
+    else:
+        if pulse_count > 0 and held_ms >= CODE_GAP_MS:
+            reported_code = pulse_count
+            pulse_count = 0
+            idle = 0
+            message = "1 FLASH (CALL FOR HEAT / WAIT)" if reported_code == 1 else "FLASH CODE: {}".format(reported_code)
+            print("[CODE] Latched {} flash(es) -> {}".format(reported_code, message))
+
+        elif pulse_count == 0 and held_ms >= HEATER_OFF_MS:
+            if idle == 0:
+                print("[STATE] Dark (>5.5s) -> HEATER OFF")
+            idle = 1
+            status = 0
+            reported_code = 0
+            message = "HEATER OFF"
+
+    if message != last_light_msg or status != last_light_status:
+        light_payload = ujson.dumps({"Message": message, "Status": status})
+        try:
+            mqtt.publish(TOPIC_LIGHT, light_payload)
+            print("[MQTT] -> Furnace/Light:", light_payload)
+            last_light_msg = message
+            last_light_status = status
+        except Exception as e:
+            print("[MQTT] Reconnecting:", e)
+            mqtt = connect_mqtt()
+
+    if time.ticks_diff(now_ms, last_publish_ms) >= HEARTBEAT_PUBLISH_MS:
+        off_count = (off_count + 1) if status == 0 else 0
+        m5_payload = ujson.dumps({
+            "Idle": idle,
+            "Time": get_unix_time(),
+            "Offcount": off_count,
+            "Message": message,
+            "Status": status
+        })
+        try:
+            mqtt.publish(TOPIC_M5, m5_payload)
+            print("[MQTT] -> Furnace/m5:", m5_payload)
+        except Exception as e:
+            print("[MQTT] Reconnecting:", e)
+            mqtt = connect_mqtt()
+
+        last_publish_ms = now_ms
+
+    time.sleep_ms(SAMPLE_INTERVAL_MS)
