@@ -1,136 +1,296 @@
-esphome:
-  name: furnace-led-reader
-  friendly_name: Furnace LED Code Reader
+import os, sys, io
+import M5
+from M5 import *
+import machine
+import esp32
+import network
+import time
+import ujson
+import ntptime
+from machine import Pin, ADC
+from umqtt.simple import MQTTClient
 
-esp32:
-  board: m5stack-atom
-  framework:
-    type: arduino
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
+SCRIPT_VERSION = "2.2.0-A97"
 
-logger:
-ota:
-  - platform: esphome
+MQTT_BROKER = "192.168.1.100"
+MQTT_PORT = 1883
+MQTT_CLIENT_ID = "m5_atom_furnace"
+MQTT_USER = None  # Set string if broker requires authentication
+MQTT_PASS = None  # Set string if broker requires authentication
 
-wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+TOPIC_STATUS = b"Furnace/Status"
+TOPIC_EVENT = b"Furnace/Event"
+TOPIC_CMD = b"Furnace/Cmd"
 
-# MQTT Configuration (Plain TCP on port 1883, no TLS)
-mqtt:
-  broker: 192.168.1.100
-  port: 1883
-  # Optional: uncomment if your Mosquitto/MQTT broker requires auth
-  # username: !secret mqtt_user
-  # password: !secret mqtt_password
-  topic_prefix: furnace/led_reader
-  discovery: true
-  # Fires immediately once MQTT connects on initial power-up/reboot
-  on_connect:
-    - mqtt.publish:
-        topic: furnace/led_reader/heartbeat
-        payload: '{"status":"online","event":"boot"}'
-        retain: true
-    - component.update: device_uptime
+# Sensor Setup (M5 Atom Lite Grove Port: G32 / G26)
+USE_ANALOG = True
+ANALOG_PIN = 32
+DIGITAL_PIN = 26
 
-globals:
-  - id: pulse_counter
-    type: int
-    restore_value: no
-    initial_value: '0'
+# Threshold & Polarity (Adjust LIGHT_THRESHOLD based on [DBG] console printout)
+LIGHT_THRESHOLD = 2000
+INVERT_ANALOG = True         # True = Lower raw ADC value means LED is ON
+DIGITAL_ACTIVE_HIGH = False  # False = Digital 0 means LED is ON
 
-# Periodic 1-hour heartbeat (publishes every 1 hour after boot)
-interval:
-  - interval: 1h
-    then:
-      - mqtt.publish:
-          topic: furnace/led_reader/heartbeat
-          payload: !lambda |-
-            char buf[128];
-            snprintf(buf, sizeof(buf), "{\"status\":\"online\",\"event\":\"hourly\",\"uptime_s\":%.0f,\"rssi\":%.0f}", id(device_uptime).state, id(wifi_signal_db).state);
-            return std::string(buf);
-          retain: true
+# Sampling & Timing (ms)
+SAMPLE_MS = 100              # 100ms = 3 samples per 300ms flash/space
+DEBOUNCE_SAMPLES = 2         # Requires 2 matching reads (200ms) to confirm edge
+STEADY_ON_MS = 2500          # Held ON >= 2.5s -> Steady ON (not blinking)
+SEQUENCE_GAP_MS = 1800       # Held OFF >= 1.8s after pulses -> End of flash sequence
+HEATER_OFF_MS = 5000         # Held OFF >= 5.0s with 0 pulses -> Heater OFF
+HEARTBEAT_MS = 5000          # Publish periodic status every 5 seconds
 
-# Sensors
-sensor:
-  # 1. Read raw voltage from the photoresistor every 20ms
-  - platform: adc
-    pin: GPIO32
-    id: ldr_voltage
-    name: "Furnace LED Raw Voltage"
-    attenuation: 12db
-    update_interval: 20ms
-    internal: true
+# Armstrong A97USVX Diagnostic LED Descriptions
+A97_CODES = {
+    1: "1 Flash: Call for Heat / Normal Operation or Waiting on Pressure Switch",
+    2: "2 Flashes: System Lockout (Retries Exceeded)",
+    3: "3 Flashes: Pressure Switch Error (Open or Stuck Closed)",
+    4: "4 Flashes: High Limit or Rollout Switch Open",
+    5: "5 Flashes: Flame Sensed Out of Sequence",
+    6: "6 Flashes: Pressure Switch Cycle Lockout",
+    7: "7 Flashes: Gas Valve / Ignition Control Fault",
+    8: "8 Flashes: Low Flame Sense Current",
+    9: "9 Flashes: Line Voltage / Polarity / Grounding Fault",
+    10: "10 Flashes: Blower Motor / Communication Fault"
+}
 
-  # 2. Final flash count -> furnace/led_reader/sensor/furnace_flash_count/state
-  - platform: template
-    name: "Furnace Flash Count"
-    id: last_flash_count
-    accuracy_decimals: 0
-    icon: "mdi:counter"
-    on_value:
-      then:
-        - text_sensor.template.publish:
-            id: furnace_fault_text
-            state: !lambda |-
-              int c = (int)x;
-              switch(c) {
-                case 1: return "1 Flash: Reverse Polarity / Grounding Issue";
-                case 2: return "2 Flashes: Pressure Switch Open (Check Collector Box / Drain / Vent)";
-                case 3: return "3 Flashes: Pressure Switch Stuck Closed";
-                case 4: return "4 Flashes: High Limit Switch Open (Overheat / Airflow)";
-                case 5: return "5 Flashes: Rollout / Auxiliary Limit Open";
-                case 6: return "6 Flashes: Flame Sensed Without Gas Valve (Stuck Gas Valve)";
-                case 7: return "7 Flashes: Ignition Lockout / Failed to Light (Check Burners / Crossover / Gas)";
-                case 8: return "8 Flashes: Low Flame Sense Current (Clean Flame Sensor)";
-                case 9: return "9 Flashes: Control Board Internal Fault";
-                default: return "Code: " + to_string(c) + " Flashes (Check Board Manual)";
-              }
+# ==========================================
+# 2. GLOBAL STATE VARIABLES
+# ==========================================
+sensor = None
+mqtt = None
 
-  # 3. Uptime sensor (also updates automatically every 1h to MQTT)
-  - platform: uptime
-    name: "Uptime"
-    id: device_uptime
-    update_interval: 1h
+current_state_num = 0
+current_description = "0: Heater Off / LED Dark"
+current_flash_count = 0
+state_start_ms = 0
 
-  # 4. Wi-Fi Signal sensor (also updates automatically every 1h to MQTT)
-  - platform: wifi_signal
-    name: "WiFi Signal"
-    id: wifi_signal_db
-    update_interval: 1h
+debounced_led = 0
+candidate_led = 0
+candidate_count = 0
+last_edge_ms = 0
+pulse_accumulator = 0
 
-# Convert analog voltage into a clean ON/OFF pulse sensor
-binary_sensor:
-  - platform: template
-    name: "Furnace LED State"
-    id: led_state
-    internal: true
-    lambda: |-
-      return id(ldr_voltage).state > 1.5;
-    filters:
-      - delayed_on: 40ms
-      - delayed_off: 40ms
-    on_press:
-      then:
-        - lambda: |-
-            id(pulse_counter) += 1;
-        - script.execute: commit_flash_code
+last_heartbeat_ms = 0
+last_raw_log_ms = 0
 
-# Wait for the 1.8-second inter-code pause, then latch & publish
-script:
-  - id: commit_flash_code
-    mode: restart
-    then:
-      - delay: 1800ms
-      - lambda: |-
-          int count = id(pulse_counter);
-          id(pulse_counter) = 0;
-          if (count > 0) {
-            id(last_flash_count).publish_state(count);
-          }
+# ==========================================
+# 3. HELPER FUNCTIONS
+# ==========================================
+def read_raw_state():
+    if USE_ANALOG:
+        raw = sensor.read()
+        state = (1 if raw < LIGHT_THRESHOLD else 0) if INVERT_ANALOG else (1 if raw > LIGHT_THRESHOLD else 0)
+        return state, raw
+    else:
+        raw = sensor.value()
+        state = (1 if raw == 1 else 0) if DIGITAL_ACTIVE_HIGH else (1 if raw == 0 else 0)
+        return state, raw
 
-# Decoded text -> furnace/led_reader/text_sensor/furnace_fault_diagnosis/state
-text_sensor:
-  - platform: template
-    name: "Furnace Fault Diagnosis"
-    id: furnace_fault_text
-    icon: "mdi:alert-circle-outline"
+def get_ip():
+    wlan = network.WLAN(network.STA_IF)
+    return wlan.ifconfig()[0] if wlan.isconnected() else "0.0.0.0"
+
+def sync_ntp():
+    try:
+        ntptime.settime()
+        print("[NTP] Time synced successfully")
+    except Exception as e:
+        print("[NTP] Sync skipped:", e)
+
+def get_epoch_seconds():
+    t = int(time.time())
+    return t + 946684800 if t < 1500000000 else t
+
+def switch_to_cloud_and_reboot():
+    """Sets UIFlow 2.0 NVS boot mode back to Cloud IDE (1) and resets."""
+    print("[CMD] Switching boot mode to UIFlow Cloud IDE and rebooting...")
+    try:
+        nvs = esp32.NVS("uiflow")
+        nvs.set_i32("mode", 1)  # 1 = Cloud Mode, 2 = App/Run Always Mode
+        nvs.commit()
+    except Exception as e:
+        print("[CMD] NVS mode update note:", e)
+
+    try:
+        ack = ujson.dumps({
+            "Event": "REBOOT_TO_CLOUD",
+            "Version": SCRIPT_VERSION,
+            "IP": get_ip(),
+            "Timestamp": get_epoch_seconds()
+        })
+        mqtt.publish(TOPIC_EVENT, ack)
+        time.sleep_ms(300)
+    except Exception:
+        pass
+
+    machine.reset()
+
+def on_mqtt_message(topic, msg):
+    topic_str = topic.decode() if isinstance(topic, bytes) else str(topic)
+    raw_cmd = msg.decode().strip() if isinstance(msg, bytes) else str(msg).strip()
+    print("[MQTT CMD] Topic: {} | Received: {}".format(topic_str, raw_cmd))
+
+    # Support plain text ("CLOUD" / "REBOOT") or JSON ({"cmd": "CLOUD"})
+    cmd_upper = raw_cmd.upper()
+    if raw_cmd.startswith("{"):
+        try:
+            parsed = ujson.loads(raw_cmd)
+            cmd_upper = str(parsed.get("cmd", parsed.get("command", ""))).upper()
+        except Exception:
+            pass
+
+    if cmd_upper == "CLOUD":
+        switch_to_cloud_and_reboot()
+    elif cmd_upper == "REBOOT":
+        print("[CMD] Rebooting device...")
+        time.sleep_ms(300)
+        machine.reset()
+
+def connect_mqtt():
+    while True:
+        try:
+            client = MQTTClient(
+                MQTT_CLIENT_ID,
+                MQTT_BROKER,
+                port=MQTT_PORT,
+                user=MQTT_USER,
+                password=MQTT_PASS,
+                keepalive=30
+            )
+            client.set_callback(on_mqtt_message)
+            client.connect()
+            client.subscribe(TOPIC_CMD)
+            print("[MQTT] Connected to {}:{} & subscribed to {}".format(
+                MQTT_BROKER, MQTT_PORT, TOPIC_CMD.decode()))
+            return client
+        except Exception as e:
+            print("[MQTT] Connection failed, retrying in 3s:", e)
+            time.sleep(3)
+
+def publish_json(client, topic, payload_dict):
+    topic_str = topic.decode() if isinstance(topic, bytes) else str(topic)
+    msg = ujson.dumps(payload_dict)
+    print("[MQTT PUB] Topic: {} | Payload: {}".format(topic_str, msg))
+    try:
+        client.publish(topic, msg)
+        return client
+    except Exception as e:
+        print("[MQTT ERR] Publish failed ({}), reconnecting...".format(e))
+        client = connect_mqtt()
+        client.publish(topic, msg)
+        print("[MQTT RE-PUB] Topic: {} | Payload: {}".format(topic_str, msg))
+        return client
+
+def set_system_state(new_num, new_desc, flashes=0):
+    global current_state_num, current_description, current_flash_count, state_start_ms, mqtt
+    if new_num != current_state_num or flashes != current_flash_count:
+        current_state_num = new_num
+        current_description = new_desc
+        current_flash_count = flashes
+        state_start_ms = time.ticks_ms()
+        print("[STATE] Changed -> State {}: {} (Flashes: {})".format(
+            new_num, new_desc, flashes))
+
+        payload = {
+            "Timestamp": get_epoch_seconds(),
+            "SecondsInState": 0,
+            "State": current_state_num,
+            "Flashes": current_flash_count,
+            "Description": current_description
+        }
+        mqtt = publish_json(mqtt, TOPIC_EVENT, payload)
+
+# ==========================================
+# 4. UIFLOW SETUP & LOOP
+# ==========================================
+def setup():
+    global sensor, mqtt, state_start_ms, last_edge_ms, last_heartbeat_ms, last_raw_log_ms
+
+    M5.begin()
+
+    if USE_ANALOG:
+        sensor = ADC(Pin(ANALOG_PIN))
+        sensor.atten(ADC.ATTN_11DB)
+    else:
+        sensor = Pin(DIGITAL_PIN, Pin.IN)
+
+    print("==========================================")
+    print("[BOOT] Starting Furnace Monitor v{}".format(SCRIPT_VERSION))
+    print("[NET]  Local IP: {}".format(get_ip()))
+    sync_ntp()
+    mqtt = connect_mqtt()
+
+    startup_payload = {
+        "Event": "UP",
+        "Version": SCRIPT_VERSION,
+        "IP": get_ip(),
+        "Timestamp": get_epoch_seconds()
+    }
+    mqtt = publish_json(mqtt, TOPIC_EVENT, startup_payload)
+
+    now = time.ticks_ms()
+    state_start_ms = now
+    last_edge_ms = now
+    last_heartbeat_ms = now
+    last_raw_log_ms = now
+    print("[SYS] Sampling every {}ms | Listening on {} for CLOUD/REBOOT".format(
+        SAMPLE_MS, TOPIC_CMD.decode()))
+
+def loop():
+    global debounced_led, candidate_led, candidate_count, last_edge_ms
+    global pulse_accumulator, last_heartbeat_ms, last_raw_log_ms, mqtt
+
+    M5.update()
+    now_ms = time.ticks_ms()
+
+    # Check for incoming MQTT commands (non-blocking)
+    try:
+        mqtt.check_msg()
+    except Exception as e:
+        print("[MQTT ERR] check_msg failed ({}), reconnecting...".format(e))
+        mqtt = connect_mqtt()
+
+    raw_led, raw_val = read_raw_state()
+
+    # Periodic web console debug every 2s
+    if time.ticks_diff(now_ms, last_raw_log_ms) >= 2000:
+        sec_in_state = time.ticks_diff(now_ms, state_start_ms) // 1000
+        print("[DBG] Raw: {} | LED: {} | State: {} ({}s) | PulsesAcc: {}".format(
+            raw_val, debounced_led, current_state_num, sec_in_state, pulse_accumulator))
+        last_raw_log_ms = now_ms
+
+    # 1. Debounce Filter (requires 2 consecutive identical samples = 200ms)
+    if raw_led != debounced_led:
+        if raw_led == candidate_led:
+            candidate_count += 1
+        else:
+            candidate_led = raw_led
+            candidate_count = 1
+
+        if candidate_count >= DEBOUNCE_SAMPLES:
+            edge_duration = time.ticks_diff(now_ms, last_edge_ms)
+            debounced_led = candidate_led
+            candidate_count = 0
+            last_edge_ms = now_ms
+
+            if debounced_led == 1:
+                pulse_accumulator += 1
+                print("[EDGE] LED ON  | Pulse #{} (was OFF {}ms)".format(
+                    pulse_accumulator, edge_duration))
+            else:
+                print("[EDGE] LED OFF | Pulse width: {}ms".format(edge_duration))
+    else:
+        candidate_count = 0
+
+    # 2. Evaluate Held LED Duration
+    held_ms = time.ticks_diff(now_ms, last_edge_ms)
+
+    if debounced_led == 1:
+        if held_ms >= STEADY_ON_MS:
+            pulse_accumulator = 0
+            set_system_state(1, "1: Steady ON / Ready", flashes=0)
+    else:
