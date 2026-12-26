@@ -11,17 +11,24 @@ from umqtt.simple import MQTTClient
 # ==========================================
 # 1. CONFIGURATION
 # ==========================================
-SCRIPT_VERSION = "2.2.0-A97"
+SCRIPT_VERSION = "2.2.1-A97-OTA"
 
 MQTT_BROKER = "192.168.21.111"
 MQTT_PORT = 1883
 MQTT_CLIENT_ID = "m5_atom_furnace"
-MQTT_USER = "m5"  # Set string if broker requires authentication
-MQTT_PASS = "m5pass"  # Set string if broker requires authentication
+MQTT_USER = "m5"       # Set string if broker requires authentication
+MQTT_PASS = "m5pass"   # Set string if broker requires authentication
 
 TOPIC_STATUS = b"Furnace/Status"
 TOPIC_EVENT = b"Furnace/Event"
 TOPIC_CMD = b"Furnace/Command"
+
+# Over-the-Air (OTA) Script Update Settings
+# Publish "UPDATE" to Furnace/Command to pull SCRIPT_URL,
+# or publish "UPDATE http://192.168.21.111:8000/new_script.py" for a one-off URL.
+SCRIPT_URL = "http://192.168.21.111:8000/m5-furnace-2026.py"
+TARGET_SCRIPT = "main.py"
+STAGING_SCRIPT = "_update_staging.py"
 
 # Sensor Setup (M5 Atom Lite Grove Port: G32 / G26)
 USE_ANALOG = True
@@ -116,213 +123,56 @@ def get_epoch_seconds():
     t = int(time.time())
     return t + 946684800 if t < 1500000000 else t
 
-def on_mqtt_msg(topic, msg):
-    cmd = msg.decode().strip().upper()
-    print("[MQTT CMD] Topic: {} | Msg: {}".format(topic, cmd))
-    if cmd == "REBOOT":
-        print("[SYS] Remote reboot requested via MQTT...")
-        time.sleep(0.5)
-        reset()
-
-def try_connect_mqtt(force=False):
-    global last_mqtt_retry_ms
-    now = time.ticks_ms()
-    if not force and time.ticks_diff(now, last_mqtt_retry_ms) < MQTT_RETRY_MS:
-        return None
-    last_mqtt_retry_ms = now
-
-    if not ensure_wifi():
-        print("[MQTT] Skipping connect: Wi-Fi offline")
-        return None
-
+def download_and_apply_update(url):
+    wdt.feed()
     try:
-        client = MQTTClient(
-            MQTT_CLIENT_ID,
-            MQTT_BROKER,
-            port=MQTT_PORT,
-            user=MQTT_USER,
-            password=MQTT_PASS,
-            keepalive=30
-        )
-        client.set_callback(on_mqtt_msg)
-        client.connect()
-        client.subscribe(TOPIC_CMD)
-        print("[MQTT] Connected to broker {}:{}".format(MQTT_BROKER, MQTT_PORT))
-        return client
-    except Exception as e:
-        print("[MQTT] Connect failed (retry in 10s):", e)
-        return None
+        import urequests as http
+    except ImportError:
+        import requests as http
 
-def publish_json(client, topic, payload_dict):
-    topic_str = topic.decode() if isinstance(topic, bytes) else str(topic)
-    msg = ujson.dumps(payload_dict)
-    print("[MQTT PUB] Topic: {} | Payload: {}".format(topic_str, msg))
-
-    if client is None:
-        client = try_connect_mqtt()
-        if client is None:
-            return None
-
+    print("[OTA] Downloading script from:", url)
+    resp = None
     try:
-        client.publish(topic, msg)
-        return client
-    except Exception as e:
-        print("[MQTT ERR] Publish failed ({}), marking disconnected".format(e))
+        resp = http.get(url)
+        wdt.feed()
+        if resp.status_code != 200:
+            print("[OTA] HTTP error status:", resp.status_code)
+            return False
+
+        code_text = resp.text
+        if not code_text or len(code_text) < 50:
+            print("[OTA] Downloaded content empty or too short")
+            return False
+
+        # Validate syntax before touching the running script
+        compile(code_text, TARGET_SCRIPT, "exec")
+        wdt.feed()
+
+        with open(STAGING_SCRIPT, "w") as f:
+            f.write(code_text)
+
         try:
-            client.disconnect()
-        except:
+            os.remove(TARGET_SCRIPT)
+        except OSError:
             pass
-        return None
 
-def set_system_state(new_num, new_desc, flashes=0):
-    global current_state_num, current_description, current_flash_count, state_start_ms, mqtt
-    if new_num != current_state_num or flashes != current_flash_count:
-        current_state_num = new_num
-        current_description = new_desc
-        current_flash_count = flashes
-        state_start_ms = time.ticks_ms()
-        print("[STATE] Changed -> State {}: {} (Flashes: {})".format(
-            new_num, new_desc, flashes))
-
-        payload = {
-            "Timestamp": get_epoch_seconds(),
-            "SecondsInState": 0,
-            "State": current_state_num,
-            "Flashes": current_flash_count,
-            "Description": current_description
-        }
-        mqtt = publish_json(mqtt, TOPIC_EVENT, payload)
-
-# ==========================================
-# 4. UIFLOW SETUP & LOOP
-# ==========================================
-def setup():
-    global sensor, mqtt, state_start_ms, last_edge_ms, last_heartbeat_ms, last_raw_log_ms
-
-    M5.begin()
-    wdt.feed()
-
-    if USE_ANALOG:
-        sensor = ADC(Pin(ANALOG_PIN))
-        sensor.atten(ADC.ATTN_11DB)
-    else:
-        sensor = Pin(DIGITAL_PIN, Pin.IN)
-
-    print("==========================================")
-    print("[BOOT] Starting Furnace Monitor v{}".format(SCRIPT_VERSION))
-    print("[NET]  Local IP: {}".format(get_ip()))
-    sync_ntp()
-    mqtt = try_connect_mqtt(force=True)
-
-    startup_payload = {
-        "Event": "UP",
-        "Version": SCRIPT_VERSION,
-        "IP": get_ip(),
-        "Timestamp": get_epoch_seconds()
-    }
-    mqtt = publish_json(mqtt, TOPIC_EVENT, startup_payload)
-
-    now = time.ticks_ms()
-    state_start_ms = now
-    last_edge_ms = now
-    last_heartbeat_ms = now
-    last_raw_log_ms = now
-    print("[SYS] Sampling every {}ms (3x per 300ms pulse)...".format(SAMPLE_MS))
-
-def loop():
-    global debounced_led, candidate_led, candidate_count, last_edge_ms
-    global pulse_accumulator, last_heartbeat_ms, last_raw_log_ms, mqtt
-
-    wdt.feed()
-    M5.update()
-
-    # Keep MQTT alive & check for remote commands (e.g. "REBOOT" on Furnace/Command)
-    if mqtt is None:
-        mqtt = try_connect_mqtt()
-    else:
-        try:
-            mqtt.check_msg()
-        except Exception as e:
-            print("[MQTT] check_msg error ({}), marking disconnected".format(e))
-            try:
-                mqtt.disconnect()
-            except:
-                pass
-            mqtt = None
-
-    now_ms = time.ticks_ms()
-    raw_led, raw_val = read_raw_state()
-
-    # Periodic web console debug every 2s
-    if time.ticks_diff(now_ms, last_raw_log_ms) >= 2000:
-        sec_in_state = time.ticks_diff(now_ms, state_start_ms) // 1000
-        print("[DBG] Raw: {} | LED: {} | State: {} ({}s) | PulsesAcc: {}".format(
-            raw_val, debounced_led, current_state_num, sec_in_state, pulse_accumulator))
-        last_raw_log_ms = now_ms
-
-    # 1. Debounce Filter (requires 2 consecutive identical samples = 200ms)
-    if raw_led != debounced_led:
-        if raw_led == candidate_led:
-            candidate_count += 1
-        else:
-            candidate_led = raw_led
-            candidate_count = 1
-
-        if candidate_count >= DEBOUNCE_SAMPLES:
-            edge_duration = time.ticks_diff(now_ms, last_edge_ms)
-            debounced_led = candidate_led
-            candidate_count = 0
-            last_edge_ms = now_ms
-
-            if debounced_led == 1:
-                pulse_accumulator += 1
-                print("[EDGE] LED ON  | Pulse #{} (was OFF {}ms)".format(
-                    pulse_accumulator, edge_duration))
-            else:
-                print("[EDGE] LED OFF | Pulse width: {}ms".format(edge_duration))
-    else:
-        candidate_count = 0
-
-    # 2. Evaluate Held LED Duration
-    held_ms = time.ticks_diff(now_ms, last_edge_ms)
-
-    if debounced_led == 1:
-        if held_ms >= STEADY_ON_MS:
-            pulse_accumulator = 0
-            set_system_state(1, "1: Steady ON / Ready", flashes=0)
-    else:
-        if pulse_accumulator > 0 and held_ms >= SEQUENCE_GAP_MS:
-            count = pulse_accumulator
-            pulse_accumulator = 0
-            desc = A97_CODES.get(count, "{} Flashes: Unknown Diagnostic Code".format(count))
-            set_system_state(2, desc, flashes=count)
-        elif pulse_accumulator == 0 and held_ms >= HEATER_OFF_MS:
-            set_system_state(0, "0: Heater Off / LED Dark", flashes=0)
-
-    # 3. Periodic Heartbeat Status Publish
-    if time.ticks_diff(now_ms, last_heartbeat_ms) >= HEARTBEAT_MS:
-        last_heartbeat_ms = now_ms
-        sec_in_state = time.ticks_diff(now_ms, state_start_ms) // 1000
-        hb_payload = {
-            "Timestamp": get_epoch_seconds(),
-            "SecondsInState": sec_in_state,
-            "State": current_state_num,
-            "Flashes": current_flash_count,
-            "Description": current_description,
-            "Version": SCRIPT_VERSION
-        }
-        mqtt = publish_json(mqtt, TOPIC_STATUS, hb_payload)
-
-# ==========================================
-# 5. MAIN ENTRYPOINT WITH CRASH GUARD
-# ==========================================
-if __name__ == "__main__":
-    try:
-        setup()
-        while True:
-            loop()
-            time.sleep_ms(SAMPLE_MS)
+        os.rename(STAGING_SCRIPT, TARGET_SCRIPT)
+        print("[OTA] Updated {} successfully. Rebooting...".format(TARGET_SCRIPT))
+        return True
     except Exception as e:
-        sys.print_exception(e)
-        time.sleep(5)
-        reset()
+        print("[OTA] Update failed:", e)
+        try:
+            os.remove(STAGING_SCRIPT)
+        except OSError:
+            pass
+        return False
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+def on_mqtt_msg(topic, msg):
+    raw_cmd = msg.decode().strip()
+    upper_cmd = raw_cmd.upper
