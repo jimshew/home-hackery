@@ -21,7 +21,7 @@ except Exception:
 # ==========================================
 # 1. CONFIGURATION
 # ==========================================
-SCRIPT_VERSION = "2.2.2-A97-OTA-NORGB"
+SCRIPT_VERSION = "2.2.3-A97-TIGHT"
 
 MQTT_BROKER = "192.168.21.111"
 MQTT_PORT = 1883
@@ -56,10 +56,10 @@ INVERT_ANALOG = True         # True = Lower raw ADC value means LED is ON
 DIGITAL_ACTIVE_HIGH = False  # False = Digital 0 means LED is ON
 
 # Sampling & Timing (ms)
-SAMPLE_MS = 100              # 100ms = 3 samples per 300ms flash/space
+SAMPLE_MS = 25              # 100ms = 3 samples per 300ms flash/space
 DEBOUNCE_SAMPLES = 2         # Requires 2 matching reads (200ms) to confirm edge
 STEADY_ON_MS = 2500          # Held ON >= 2.5s -> Steady ON (not blinking)
-SEQUENCE_GAP_MS = 1800       # Held OFF >= 1.8s after pulses -> End of flash sequence
+SEQUENCE_GAP_MS = 1500       # Held OFF >= 1.8s after pulses -> End of flash sequence
 HEATER_OFF_MS = 5000         # Held OFF >= 5.0s with 0 pulses -> Heater OFF
 HEARTBEAT_MS = 5000          # Publish periodic status every 5 seconds
 MQTT_RETRY_MS = 10000        # Retry MQTT reconnect every 10s during an outage
@@ -403,8 +403,7 @@ def loop():
     held_ms = time.ticks_diff(now_ms, last_edge_ms)
 
     if debounced_led == 1:
-        if held_ms >= STEADY_ON_MS:
-            pulse_accumulator = 0
+        if pulse_accumulator==0 and held_ms >= STEADY_ON_MS:
             set_system_state(1, "1: Steady ON / Ready", flashes=0)
     else:
         if pulse_accumulator > 0 and held_ms >= SEQUENCE_GAP_MS:
