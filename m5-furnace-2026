@@ -8,10 +8,20 @@ import ntptime
 from machine import Pin, ADC, WDT, reset
 from umqtt.simple import MQTTClient
 
+try:
+    from hardware import RGB
+except Exception:
+    RGB = None
+
+try:
+    import neopixel
+except Exception:
+    neopixel = None
+
 # ==========================================
 # 1. CONFIGURATION
 # ==========================================
-SCRIPT_VERSION = "2.2.1-A97-OTA"
+SCRIPT_VERSION = "2.2.2-A97-OTA-NORGB"
 
 MQTT_BROKER = "192.168.21.111"
 MQTT_PORT = 1883
@@ -29,6 +39,11 @@ TOPIC_CMD = b"Furnace/Command"
 SCRIPT_URL = "http://192.168.21.111:8000/m5-furnace-2026.py"
 TARGET_SCRIPT = "main.py"
 STAGING_SCRIPT = "_update_staging.py"
+
+# Atom Lite Built-in RGB LED Control
+DISABLE_RGB_LED = True
+ATOM_RGB_PIN = 27
+RGB_REFRESH_MS = 5000
 
 # Sensor Setup (M5 Atom Lite Grove Port: G32 / G26)
 USE_ANALOG = True
@@ -68,8 +83,11 @@ A97_CODES = {
 # ==========================================
 wdt = WDT(timeout=30000)     # Auto-reboot if main loop freezes > 30s
 sensor = None
+rgb_dev = None
+np_dev = None
 mqtt = None
 last_mqtt_retry_ms = 0
+last_rgb_off_ms = 0
 
 current_state_num = 0
 current_description = "0: Heater Off / LED Dark"
@@ -88,6 +106,35 @@ last_raw_log_ms = 0
 # ==========================================
 # 3. HELPER FUNCTIONS
 # ==========================================
+def turn_off_rgb(force=False):
+    global rgb_dev, np_dev, last_rgb_off_ms
+    if not DISABLE_RGB_LED:
+        return
+    now = time.ticks_ms()
+    if not force and time.ticks_diff(now, last_rgb_off_ms) < RGB_REFRESH_MS:
+        return
+    last_rgb_off_ms = now
+
+    if RGB is not None:
+        try:
+            if rgb_dev is None:
+                rgb_dev = RGB()
+            if rgb_dev is not None:
+                rgb_dev.set_brightness(0)
+                rgb_dev.fill_color(0x000000)
+                return
+        except Exception:
+            pass
+
+    if neopixel is not None:
+        try:
+            if np_dev is None:
+                np_dev = neopixel.NeoPixel(Pin(ATOM_RGB_PIN, Pin.OUT), 1)
+            np_dev[0] = (0, 0, 0)
+            np_dev.write()
+        except Exception:
+            pass
+
 def read_raw_state():
     if USE_ANALOG:
         raw = sensor.read()
@@ -175,14 +222,14 @@ def download_and_apply_update(url):
 
 def on_mqtt_msg(topic, msg):
     raw_cmd = msg.decode().strip()
-    upper_cmd = raw_cmd.upper()
+    cmd = raw_cmd.upper()
     print("[MQTT CMD] Topic: {} | Msg: {}".format(topic, raw_cmd))
 
-    if upper_cmd == "REBOOT":
+    if cmd == "REBOOT":
         print("[SYS] Remote reboot requested via MQTT...")
         time.sleep(0.5)
         reset()
-    elif upper_cmd == "UPDATE" or upper_cmd.startswith("UPDATE "):
+    elif cmd == "UPDATE" or cmd.startswith("UPDATE "):
         parts = raw_cmd.split(None, 1)
         url = parts[1].strip() if len(parts) > 1 else SCRIPT_URL
         if not url:
@@ -264,4 +311,134 @@ def set_system_state(new_num, new_desc, flashes=0):
 # 4. UIFLOW SETUP & LOOP
 # ==========================================
 def setup():
-    global sensor, mqtt, state_start_ms, last_edge_ms, last_heartbeat_ms, last_raw_
+    global sensor, mqtt, state_start_ms, last_edge_ms, last_heartbeat_ms, last_raw_log_ms
+
+    M5.begin()
+    wdt.feed()
+    turn_off_rgb(force=True)
+
+    if USE_ANALOG:
+        sensor = ADC(Pin(ANALOG_PIN))
+        sensor.atten(ADC.ATTN_11DB)
+    else:
+        sensor = Pin(DIGITAL_PIN, Pin.IN)
+
+    print("==========================================")
+    print("[BOOT] Starting Furnace Monitor v{}".format(SCRIPT_VERSION))
+    print("[NET]  Local IP: {}".format(get_ip()))
+    sync_ntp()
+    mqtt = try_connect_mqtt(force=True)
+
+    startup_payload = {
+        "Event": "UP",
+        "Version": SCRIPT_VERSION,
+        "IP": get_ip(),
+        "Timestamp": get_epoch_seconds()
+    }
+    mqtt = publish_json(mqtt, TOPIC_EVENT, startup_payload)
+
+    now = time.ticks_ms()
+    state_start_ms = now
+    last_edge_ms = now
+    last_heartbeat_ms = now
+    last_raw_log_ms = now
+    print("[SYS] Sampling every {}ms (3x per 300ms pulse)...".format(SAMPLE_MS))
+
+def loop():
+    global debounced_led, candidate_led, candidate_count, last_edge_ms
+    global pulse_accumulator, last_heartbeat_ms, last_raw_log_ms, mqtt
+
+    wdt.feed()
+    M5.update()
+    turn_off_rgb()
+
+    # Keep MQTT alive & check for remote commands (e.g. "REBOOT" or "UPDATE" on Furnace/Command)
+    if mqtt is None:
+        mqtt = try_connect_mqtt()
+    else:
+        try:
+            mqtt.check_msg()
+        except Exception as e:
+            print("[MQTT] check_msg error ({}), marking disconnected".format(e))
+            try:
+                mqtt.disconnect()
+            except:
+                pass
+            mqtt = None
+
+    now_ms = time.ticks_ms()
+    raw_led, raw_val = read_raw_state()
+
+    # Periodic web console debug every 2s
+    if time.ticks_diff(now_ms, last_raw_log_ms) >= 2000:
+        sec_in_state = time.ticks_diff(now_ms, state_start_ms) // 1000
+        print("[DBG] Raw: {} | LED: {} | State: {} ({}s) | PulsesAcc: {}".format(
+            raw_val, debounced_led, current_state_num, sec_in_state, pulse_accumulator))
+        last_raw_log_ms = now_ms
+
+    # 1. Debounce Filter (requires 2 consecutive identical samples = 200ms)
+    if raw_led != debounced_led:
+        if raw_led == candidate_led:
+            candidate_count += 1
+        else:
+            candidate_led = raw_led
+            candidate_count = 1
+
+        if candidate_count >= DEBOUNCE_SAMPLES:
+            edge_duration = time.ticks_diff(now_ms, last_edge_ms)
+            debounced_led = candidate_led
+            candidate_count = 0
+            last_edge_ms = now_ms
+
+            if debounced_led == 1:
+                pulse_accumulator += 1
+                print("[EDGE] LED ON  | Pulse #{} (was OFF {}ms)".format(
+                    pulse_accumulator, edge_duration))
+            else:
+                print("[EDGE] LED OFF | Pulse width: {}ms".format(edge_duration))
+    else:
+        candidate_count = 0
+
+    # 2. Evaluate Held LED Duration
+    held_ms = time.ticks_diff(now_ms, last_edge_ms)
+
+    if debounced_led == 1:
+        if held_ms >= STEADY_ON_MS:
+            pulse_accumulator = 0
+            set_system_state(1, "1: Steady ON / Ready", flashes=0)
+    else:
+        if pulse_accumulator > 0 and held_ms >= SEQUENCE_GAP_MS:
+            count = pulse_accumulator
+            pulse_accumulator = 0
+            desc = A97_CODES.get(count, "{} Flashes: Unknown Diagnostic Code".format(count))
+            set_system_state(2, desc, flashes=count)
+        elif pulse_accumulator == 0 and held_ms >= HEATER_OFF_MS:
+            set_system_state(0, "0: Heater Off / LED Dark", flashes=0)
+
+    # 3. Periodic Heartbeat Status Publish
+    if time.ticks_diff(now_ms, last_heartbeat_ms) >= HEARTBEAT_MS:
+        last_heartbeat_ms = now_ms
+        sec_in_state = time.ticks_diff(now_ms, state_start_ms) // 1000
+        hb_payload = {
+            "Timestamp": get_epoch_seconds(),
+            "SecondsInState": sec_in_state,
+            "State": current_state_num,
+            "Flashes": current_flash_count,
+            "Description": current_description,
+            "Version": SCRIPT_VERSION
+        }
+        mqtt = publish_json(mqtt, TOPIC_STATUS, hb_payload)
+
+# ==========================================
+# 5. MAIN ENTRYPOINT WITH CRASH GUARD
+# ==========================================
+if __name__ == "__main__":
+    try:
+        setup()
+        while True:
+            loop()
+            time.sleep_ms(SAMPLE_MS)
+    except Exception as e:
+        sys.print_exception(e)
+        time.sleep(5)
+        reset()
