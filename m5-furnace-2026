@@ -175,4 +175,93 @@ def download_and_apply_update(url):
 
 def on_mqtt_msg(topic, msg):
     raw_cmd = msg.decode().strip()
-    upper_cmd = raw_cmd.upper
+    upper_cmd = raw_cmd.upper()
+    print("[MQTT CMD] Topic: {} | Msg: {}".format(topic, raw_cmd))
+
+    if upper_cmd == "REBOOT":
+        print("[SYS] Remote reboot requested via MQTT...")
+        time.sleep(0.5)
+        reset()
+    elif upper_cmd == "UPDATE" or upper_cmd.startswith("UPDATE "):
+        parts = raw_cmd.split(None, 1)
+        url = parts[1].strip() if len(parts) > 1 else SCRIPT_URL
+        if not url:
+            url = SCRIPT_URL
+        if download_and_apply_update(url):
+            time.sleep(0.5)
+            reset()
+
+def try_connect_mqtt(force=False):
+    global last_mqtt_retry_ms
+    now = time.ticks_ms()
+    if not force and time.ticks_diff(now, last_mqtt_retry_ms) < MQTT_RETRY_MS:
+        return None
+    last_mqtt_retry_ms = now
+
+    if not ensure_wifi():
+        print("[MQTT] Skipping connect: Wi-Fi offline")
+        return None
+
+    try:
+        client = MQTTClient(
+            MQTT_CLIENT_ID,
+            MQTT_BROKER,
+            port=MQTT_PORT,
+            user=MQTT_USER,
+            password=MQTT_PASS,
+            keepalive=30
+        )
+        client.set_callback(on_mqtt_msg)
+        client.connect()
+        client.subscribe(TOPIC_CMD)
+        print("[MQTT] Connected to broker {}:{}".format(MQTT_BROKER, MQTT_PORT))
+        return client
+    except Exception as e:
+        print("[MQTT] Connect failed (retry in 10s):", e)
+        return None
+
+def publish_json(client, topic, payload_dict):
+    topic_str = topic.decode() if isinstance(topic, bytes) else str(topic)
+    msg = ujson.dumps(payload_dict)
+    print("[MQTT PUB] Topic: {} | Payload: {}".format(topic_str, msg))
+
+    if client is None:
+        client = try_connect_mqtt()
+        if client is None:
+            return None
+
+    try:
+        client.publish(topic, msg)
+        return client
+    except Exception as e:
+        print("[MQTT ERR] Publish failed ({}), marking disconnected".format(e))
+        try:
+            client.disconnect()
+        except:
+            pass
+        return None
+
+def set_system_state(new_num, new_desc, flashes=0):
+    global current_state_num, current_description, current_flash_count, state_start_ms, mqtt
+    if new_num != current_state_num or flashes != current_flash_count:
+        current_state_num = new_num
+        current_description = new_desc
+        current_flash_count = flashes
+        state_start_ms = time.ticks_ms()
+        print("[STATE] Changed -> State {}: {} (Flashes: {})".format(
+            new_num, new_desc, flashes))
+
+        payload = {
+            "Timestamp": get_epoch_seconds(),
+            "SecondsInState": 0,
+            "State": current_state_num,
+            "Flashes": current_flash_count,
+            "Description": current_description
+        }
+        mqtt = publish_json(mqtt, TOPIC_EVENT, payload)
+
+# ==========================================
+# 4. UIFLOW SETUP & LOOP
+# ==========================================
+def setup():
+    global sensor, mqtt, state_start_ms, last_edge_ms, last_heartbeat_ms, last_raw_
